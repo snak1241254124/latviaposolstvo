@@ -25,7 +25,6 @@
 import time
 import logging
 import os
-import requests
 from datetime import datetime, timezone, timedelta
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
