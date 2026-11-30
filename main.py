@@ -43,11 +43,14 @@ LAST_NAME = "Сенин"
 EMAIL = "ser49200960@gmail.com"
 PHONE = "+79121259141"
 
-CHECK_INTERVAL = 60  # секунды
 LOG_FILE = "visa_bot_logs.txt"
 CHAT_ID_FILE = "saved_chat_id.txt"
 
 MSK = timezone(timedelta(hours=3))
+
+# Интервалы (секунды)
+INTERVAL_NORMAL = 20      # обычное время
+INTERVAL_PEAK = 10        # понедельник 08:30–10:30
 
 # ===================================================
 
@@ -66,8 +69,23 @@ bot = Bot(token=TELEGRAM_TOKEN)
 target_chat_ids = []
 
 
-def get_msk_now() -> str:
-    return datetime.now(MSK).strftime("%d.%m %H:%M")
+def get_msk_now() -> datetime:
+    return datetime.now(MSK)
+
+
+def get_interval() -> int:
+    """Возвращает интервал проверки в зависимости от дня и времени."""
+    now = get_msk_now()
+    # Понедельник = 0
+    if now.weekday() == 0:
+        if 8 <= now.hour < 10 or (now.hour == 10 and now.minute <= 30) or (now.hour == 8 and now.minute >= 30):
+            return INTERVAL_PEAK
+        # Уточнённая проверка 08:30–10:30
+        peak_start = now.replace(hour=8, minute=30, second=0, microsecond=0)
+        peak_end = now.replace(hour=10, minute=30, second=0, microsecond=0)
+        if peak_start <= now <= peak_end:
+            return INTERVAL_PEAK
+    return INTERVAL_NORMAL
 
 
 def load_chat_ids():
@@ -223,7 +241,7 @@ def try_book_slot(driver) -> str:
 def check_and_book():
     driver = None
     log_lines = []
-    now = datetime.now(MSK).strftime("%Y-%m-%d %H:%M:%S")
+    now = get_msk_now().strftime("%Y-%m-%d %H:%M:%S")
     log_lines.append(f"\n{'='*50}\nПроверка: {now} MSK")
 
     try:
@@ -299,9 +317,10 @@ def monitoring_loop():
             time.sleep(15)
             continue
 
+        interval = get_interval()
         start = time.time()
         result, success = check_and_book()
-        now = get_msk_now()
+        now = get_msk_now().strftime("%d.%m %H:%M")
 
         tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
 
@@ -325,7 +344,8 @@ def monitoring_loop():
         send_message(msg)
 
         elapsed = time.time() - start
-        sleep_time = max(10, CHECK_INTERVAL - elapsed)
+        sleep_time = max(5, interval - elapsed)
+        logger.info(f"Следующая проверка через {sleep_time:.0f} сек (интервал {interval} сек)")
         time.sleep(sleep_time)
 
 
