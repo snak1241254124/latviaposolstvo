@@ -15,7 +15,7 @@
 - Работает по username @snak777 и @jaydayoungan1
 - Время по МСК
 - Интервал: 40 сек обычно, 15 сек по понедельникам 08:30–10:30 МСК
-- Лёгкий Chrome под ограниченную память
+- Стабильный Chrome под контейнеры / Bothost
 
 Запуск:
 1. pip install selenium python-telegram-bot requests
@@ -127,7 +127,7 @@ async def any_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def send_message(text: str):
-    """Отправка без HTML — не ломается на ошибках Chrome."""
+    """Отправка без HTML — не ломается на ошибках."""
     if not target_chat_ids:
         logger.warning("chat_id ещё не известны — сообщение не отправлено")
         return
@@ -145,7 +145,7 @@ def send_message(text: str):
 
 
 def create_driver():
-    """Максимально лёгкий Chrome под ограниченную память."""
+    """Стабильный Chrome для контейнеров (Bothost и т.п.)."""
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
@@ -159,10 +159,8 @@ def create_driver():
     options.add_argument("--no-first-run")
     options.add_argument("--disable-default-apps")
     options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_argument("--single-process")
     options.add_argument("--disable-setuid-sandbox")
     options.add_argument("--window-size=1280,720")
-    options.add_argument("--js-flags=--max-old-space-size=128")
     options.add_argument("--disable-features=VizDisplayCompositor")
     options.add_argument(
         "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -302,6 +300,7 @@ def check_and_book():
                 driver.quit()
             except Exception:
                 pass
+        time.sleep(2)
         full_log = "\n".join(log_lines)
         logger.info(full_log)
         with open(LOG_FILE, "a", encoding="utf-8") as f:
