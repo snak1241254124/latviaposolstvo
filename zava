@@ -35,7 +35,6 @@ from telegram.error import TelegramError
 import threading
 
 # ==================== НАСТРОЙКИ ====================
-TELEGRAM_TOKEN = "9034548469:AAGV6t33PqhbJNhfg3A-UG8RiBHjisov92w"
 TARGET_USERNAME = "snak777"          # без @
 
 FIRST_NAME = "Сергей"
