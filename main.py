@@ -14,8 +14,8 @@
 - Подробно логирует все действия (консоль + файл visa_bot_logs.txt + Telegram)
 - Работает по username @snak777 и @jaydayoungan1
 - Время по МСК
-- Интервал: 20 сек обычно, 10 сек по понедельникам 08:30–10:30 МСК
-- Оптимизированный Chrome под VPS с 2 ГБ RAM
+- Интервал: 40 сек обычно, 15 сек по понедельникам 08:30–10:30 МСК
+- Лёгкий Chrome под ограниченную память
 
 Запуск:
 1. pip install selenium python-telegram-bot requests
@@ -49,8 +49,8 @@ CHAT_ID_FILE = "saved_chat_id.txt"
 
 MSK = timezone(timedelta(hours=3))
 
-INTERVAL_NORMAL = 20
-INTERVAL_PEAK = 10
+INTERVAL_NORMAL = 40   # обычное время
+INTERVAL_PEAK = 15     # понедельник 08:30–10:30
 # ===================================================
 
 logging.basicConfig(
@@ -127,14 +127,14 @@ async def any_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def send_message(text: str):
-    """Отправка через requests — стабильно обоим, без event loop ошибок."""
+    """Отправка без HTML — не ломается на ошибках Chrome."""
     if not target_chat_ids:
         logger.warning("chat_id ещё не известны — сообщение не отправлено")
         return
     for chat_id in target_chat_ids:
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+            payload = {"chat_id": chat_id, "text": text[:4000]}
             r = requests.post(url, json=payload, timeout=15)
             if r.status_code == 200:
                 logger.info(f"Сообщение отправлено в {chat_id}")
@@ -145,7 +145,7 @@ def send_message(text: str):
 
 
 def create_driver():
-    """Оптимизированный Chrome под VPS с малым количеством RAM."""
+    """Максимально лёгкий Chrome под ограниченную память."""
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
@@ -159,14 +159,17 @@ def create_driver():
     options.add_argument("--no-first-run")
     options.add_argument("--disable-default-apps")
     options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--single-process")
+    options.add_argument("--disable-setuid-sandbox")
     options.add_argument("--window-size=1280,720")
-    options.add_argument("--js-flags=--max-old-space-size=256")
+    options.add_argument("--js-flags=--max-old-space-size=128")
+    options.add_argument("--disable-features=VizDisplayCompositor")
     options.add_argument(
         "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(45)
+    driver.set_page_load_timeout(40)
     return driver
 
 
@@ -269,7 +272,6 @@ def check_and_book():
         time.sleep(5)
         log_lines.append("Шаг 2 (выбор услуги «Оформление визы») пройден")
 
-        # Правильная проверка: есть ли реальные кликабельные даты
         available_dates = driver.find_elements(
             By.CSS_SELECTOR,
             "td[data-date]:not(.cal-outside)"
@@ -323,14 +325,14 @@ def monitoring_loop():
 
         if success:
             msg = (
-                f"🎉 <b>СЛОТ ЗАБРОНИРОВАН!</b>\n\n"
+                f"🎉 СЛОТ ЗАБРОНИРОВАН!\n\n"
                 f"{result}\n\n"
                 f"Время: {now} MSK\n"
                 f"{tags} — проверь почту {EMAIL}!"
             )
         elif "Найдена доступная дата" in result or "СЛОТЫ ОБНАРУЖЕНЫ" in result:
             msg = (
-                f"🚨 <b>СЛОТЫ ПОЯВИЛИСЬ!</b>\n\n"
+                f"🚨 СЛОТЫ ПОЯВИЛИСЬ!\n\n"
                 f"{result}\n\n"
                 f"Время: {now} MSK\n"
                 f"{tags} — проверь сайт вручную, если бронь не прошла."
