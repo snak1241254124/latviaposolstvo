@@ -25,7 +25,7 @@ import logging
 import json
 import os
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
@@ -47,6 +47,8 @@ CHECK_INTERVAL = 60  # секунды
 LOG_FILE = "visa_bot_logs.txt"
 CHAT_ID_FILE = "saved_chat_id.txt"
 
+MSK = timezone(timedelta(hours=3))
+
 # ===================================================
 
 logging.basicConfig(
@@ -61,7 +63,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bot = Bot(token=TELEGRAM_TOKEN)
-target_chat_ids = []  # список chat_id всех авторизованных
+target_chat_ids = []
+
+
+def get_msk_now() -> str:
+    return datetime.now(MSK).strftime("%d.%m %H:%M")
 
 
 def load_chat_ids():
@@ -159,7 +165,7 @@ def try_book_slot(driver) -> str:
         available_dates = [d for d in available_dates if d.get_attribute("data-date")]
 
         if not available_dates:
-            return "Слоты формально есть, но кликабельных дат не найдено."
+            return "Слотов нет."
 
         first_date = available_dates[0]
         date_value = first_date.get_attribute("data-date")
@@ -217,8 +223,8 @@ def try_book_slot(driver) -> str:
 def check_and_book():
     driver = None
     log_lines = []
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    log_lines.append(f"\n{'='*50}\nПроверка: {now}")
+    now = datetime.now(MSK).strftime("%Y-%m-%d %H:%M:%S")
+    log_lines.append(f"\n{'='*50}\nПроверка: {now} MSK")
 
     try:
         driver = create_driver()
@@ -295,7 +301,7 @@ def monitoring_loop():
 
         start = time.time()
         result, success = check_and_book()
-        now = datetime.now().strftime("%d.%m %H:%M")
+        now = get_msk_now()
 
         tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
 
@@ -303,18 +309,18 @@ def monitoring_loop():
             msg = (
                 f"🎉 <b>СЛОТ ЗАБРОНИРОВАН!</b>\n\n"
                 f"{result}\n\n"
-                f"Время: {now}\n"
+                f"Время: {now} MSK\n"
                 f"{tags} — проверь почту {EMAIL}!"
             )
         elif "СЛОТЫ ОБНАРУЖЕНЫ" in result or "Найдена доступная дата" in result:
             msg = (
                 f"🚨 <b>СЛОТЫ ПОЯВИЛИСЬ!</b>\n\n"
                 f"{result}\n\n"
-                f"Время: {now}\n"
+                f"Время: {now} MSK\n"
                 f"{tags} — проверь сайт вручную, если бронь не прошла."
             )
         else:
-            msg = f"📋 Отчёт {now}\n{result}"
+            msg = f"📋 Отчёт {now} MSK\n{result}"
 
         send_message(msg)
 
