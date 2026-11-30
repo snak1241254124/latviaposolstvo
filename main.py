@@ -24,6 +24,7 @@ import time
 import logging
 import json
 import os
+import requests
 import asyncio
 from datetime import datetime, timezone, timedelta
 from selenium import webdriver
@@ -136,13 +137,17 @@ def send_message(text: str):
     if not target_chat_ids:
         logger.warning("chat_id ещё не известны — сообщение не отправлено")
         return
-
-    async def _send_to_all():
-        for chat_id in target_chat_ids:
-            try:
-                await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
-            except Exception as e:
-                logger.error(f"Не удалось отправить сообщение в {chat_id}: {e}")
+    for chat_id in target_chat_ids:
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+            payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+            r = requests.post(url, json=payload, timeout=15)
+            if r.status_code == 200:
+                logger.info(f"Сообщение отправлено в {chat_id}")
+            else:
+                logger.error(f"Ошибка отправки в {chat_id}: {r.text}")
+        except Exception as e:
+            logger.error(f"Не удалось отправить сообщение в {chat_id}: {e}")
 
     try:
         loop = asyncio.get_event_loop()
