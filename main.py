@@ -4,33 +4,34 @@
 Посольство Латвии в Москве — https://pieraksts.mfa.gov.lv/ru/moskva
 
 Что делает:
-- Проверяет наличие свободных слотов на «Оформление визы»
+- Каждую минуту проверяет наличие свободных слотов на «Оформление визы»
 - Заполняет форму данными:
-  Имя: Сергей
-  Фамилия: Сенин
-  Email: ser49200960@gmail.com
-  Телефон: +79121259141
+  Имя: Daniels
+  Фамилия: Senins
+  Email: usergandon@gmail.com
+  Телефон: +37127012071
 - Если слоты появились — пытается сразу забронировать первый доступный
 - Подробно логирует все действия (консоль + файл visa_bot_logs.txt + Telegram)
 - Работает по username @snak777 и @jaydayoungan1 (пользователь должен написать боту /start)
-- Время по МСК
-- Интервал: 20 сек обычно, 10 сек по понедельникам 08:30–10:30 МСК
 
 Запуск:
-1. pip install selenium python-telegram-bot requests
+1. pip install selenium python-telegram-bot
 2. python latvia_visa_bot_advanced.py
 3. Напиши боту /start с аккаунта @snak777 или @jaydayoungan1
 """
 
 import time
 import logging
+import json
 import os
+import asyncio
 from datetime import datetime, timezone, timedelta
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from telegram import Bot, Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.error import TelegramError
 import threading
 
 # ==================== НАСТРОЙКИ ====================
@@ -47,6 +48,7 @@ CHAT_ID_FILE = "saved_chat_id.txt"
 
 MSK = timezone(timedelta(hours=3))
 
+# Интервалы (секунды)
 INTERVAL_NORMAL = 20      # обычное время
 INTERVAL_PEAK = 10        # понедельник 08:30–10:30
 
@@ -72,8 +74,13 @@ def get_msk_now() -> datetime:
 
 
 def get_interval() -> int:
+    """Возвращает интервал проверки в зависимости от дня и времени."""
     now = get_msk_now()
+    # Понедельник = 0
     if now.weekday() == 0:
+        if 8 <= now.hour < 10 or (now.hour == 10 and now.minute <= 30) or (now.hour == 8 and now.minute >= 30):
+            return INTERVAL_PEAK
+        # Уточнённая проверка 08:30–10:30
         peak_start = now.replace(hour=8, minute=30, second=0, microsecond=0)
         peak_end = now.replace(hour=10, minute=30, second=0, microsecond=0)
         if peak_start <= now <= peak_end:
@@ -126,21 +133,27 @@ async def any_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def send_message(text: str):
-    """Отправка через requests — стабильно обоим."""
     if not target_chat_ids:
         logger.warning("chat_id ещё не известны — сообщение не отправлено")
         return
-    for chat_id in target_chat_ids:
-        try:
-            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
-            r = requests.post(url, json=payload, timeout=15)
-            if r.status_code == 200:
-                logger.info(f"Сообщение отправлено в {chat_id}")
-            else:
-                logger.error(f"Ошибка отправки в {chat_id}: {r.text}")
-        except Exception as e:
-            logger.error(f"Не удалось отправить сообщение в {chat_id}: {e}")
+
+    async def _send_to_all():
+        for chat_id in target_chat_ids:
+            try:
+                await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+            except Exception as e:
+                logger.error(f"Не удалось отправить сообщение в {chat_id}: {e}")
+
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            asyncio.run_coroutine_threadsafe(_send_to_all(), loop)
+        else:
+            loop.run_until_complete(_send_to_all())
+    except RuntimeError:
+        asyncio.run(_send_to_all())
+    except Exception as e:
+        logger.error(f"Ошибка отправки: {e}")
 
 
 def create_driver():
@@ -259,20 +272,23 @@ def check_and_book():
         time.sleep(5)
         log_lines.append("Шаг 2 (выбор услуги «Оформление визы») пройден")
 
-        # Правильная проверка: есть ли реальные кликабельные даты
-        available_dates = driver.find_elements(
-            By.CSS_SELECTOR,
-            "td[data-date]:not(.cal-outside)"
-        )
-        available_dates = [d for d in available_dates if d.get_attribute("data-date")]
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+        log_lines.append(f"Текст календаря (фрагмент): {body_text[:300]}")
 
-        if not available_dates:
+        no_slots_phrases = [
+            "visi pieejamie laiki ir aizņemti",
+            "все доступные времена заняты",
+            "нет свободных",
+        ]
+        has_no_slots = any(phrase.lower() in body_text.lower() for phrase in no_slots_phrases)
+
+        if has_no_slots:
             log_lines.append("Слотов нет.")
             logger.info("Слотов нет")
             return "Слотов нет", False
 
-        log_lines.append(f"СЛОТЫ ОБНАРУЖЕНЫ! Найдено дат: {len(available_dates)}. Начинаю бронирование...")
-        logger.warning(f"СЛОТЫ ОБНАРУЖЕНЫ — {len(available_dates)} дат")
+        log_lines.append("СЛОТЫ ОБНАРУЖЕНЫ! Начинаю бронирование...")
+        logger.warning("СЛОТЫ ОБНАРУЖЕНЫ — попытка брони")
         booking_report = try_book_slot(driver)
         log_lines.append(booking_report)
 
@@ -315,7 +331,7 @@ def monitoring_loop():
                 f"Время: {now} MSK\n"
                 f"{tags} — проверь почту {EMAIL}!"
             )
-        elif "Найдена доступная дата" in result or "СЛОТЫ ОБНАРУЖЕНЫ" in result:
+        elif "СЛОТЫ ОБНАРУЖЕНЫ" in result or "Найдена доступная дата" in result:
             msg = (
                 f"🚨 <b>СЛОТЫ ПОЯВИЛИСЬ!</b>\n\n"
                 f"{result}\n\n"
