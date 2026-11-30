@@ -12,19 +12,19 @@
   Телефон: +37127012071
 - Если слоты появились — пытается сразу забронировать первый доступный
 - Подробно логирует все действия (консоль + файл visa_bot_logs.txt + Telegram)
-- Работает по username @snak777 (пользователь должен написать боту /start)
+- Работает по username @snak777 и @jaydayoungan1 (пользователь должен написать боту /start)
 
 Запуск:
 1. pip install selenium python-telegram-bot
 2. python latvia_visa_bot_advanced.py
-3. Напиши боту /start с аккаунта @snak777
+3. Напиши боту /start с аккаунта @snak777 или @jaydayoungan1
 """
 
 import time
 import logging
 import json
 import os
-import asyncio          # ← добавь эту строку
+import asyncio
 from datetime import datetime
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -35,7 +35,8 @@ from telegram.error import TelegramError
 import threading
 
 # ==================== НАСТРОЙКИ ====================
-TARGET_USERNAME = "snak777"          # без @
+TELEGRAM_TOKEN = "9034548469:AAGV6t33PqhbJNhfg3A-UG8RiBHjisov92w"
+TARGET_USERNAMES = ["snak777", "jaydayoungan1"]  # без @
 
 FIRST_NAME = "Сергей"
 LAST_NAME = "Сенин"
@@ -60,32 +61,35 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bot = Bot(token=TELEGRAM_TOKEN)
-target_chat_id = None
+target_chat_ids = []  # список chat_id всех авторизованных
 
 
-def load_chat_id():
-    global target_chat_id
+def load_chat_ids():
+    global target_chat_ids
     if os.path.exists(CHAT_ID_FILE):
         try:
             with open(CHAT_ID_FILE, "r") as f:
-                target_chat_id = int(f.read().strip())
-            logger.info(f"Загружен сохранённый chat_id: {target_chat_id}")
+                data = f.read().strip()
+                if data:
+                    target_chat_ids = [int(x) for x in data.split(",") if x.strip()]
+            logger.info(f"Загружены сохранённые chat_id: {target_chat_ids}")
         except Exception:
             pass
 
 
 def save_chat_id(chat_id: int):
-    global target_chat_id
-    target_chat_id = chat_id
-    with open(CHAT_ID_FILE, "w") as f:
-        f.write(str(chat_id))
-    logger.info(f"Сохранён chat_id: {chat_id}")
+    global target_chat_ids
+    if chat_id not in target_chat_ids:
+        target_chat_ids.append(chat_id)
+        with open(CHAT_ID_FILE, "w") as f:
+            f.write(",".join(str(cid) for cid in target_chat_ids))
+        logger.info(f"Сохранён chat_id: {chat_id}. Все: {target_chat_ids}")
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     username = (user.username or "").lower()
-    if username == TARGET_USERNAME.lower():
+    if username in [u.lower() for u in TARGET_USERNAMES]:
         save_chat_id(update.effective_chat.id)
         await update.message.reply_text(
             f"✅ Привет, @{username}!\n"
@@ -93,38 +97,37 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         logger.info(f"Пользователь @{username} авторизован, chat_id={update.effective_chat.id}")
     else:
-        await update.message.reply_text("Этот бот только для @snak777.")
+        await update.message.reply_text("Этот бот только для @snak777 и @jaydayoungan1.")
 
 
 async def any_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     username = (user.username or "").lower()
-    if username == TARGET_USERNAME.lower() and target_chat_id is None:
+    if username in [u.lower() for u in TARGET_USERNAMES] and update.effective_chat.id not in target_chat_ids:
         save_chat_id(update.effective_chat.id)
         await update.message.reply_text("✅ Чат сохранён. Мониторинг запущен.")
 
 
 def send_message(text: str):
-    if not target_chat_id:
-        logger.warning("chat_id ещё не известен — сообщение не отправлено")
+    if not target_chat_ids:
+        logger.warning("chat_id ещё не известны — сообщение не отправлено")
         return
 
-    async def _send():
-        try:
-            await bot.send_message(chat_id=target_chat_id, text=text, parse_mode="HTML")
-        except Exception as e:
-            logger.error(f"Не удалось отправить сообщение: {e}")
+    async def _send_to_all():
+        for chat_id in target_chat_ids:
+            try:
+                await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+            except Exception as e:
+                logger.error(f"Не удалось отправить сообщение в {chat_id}: {e}")
 
     try:
-        # Берём основной event loop бота и отправляем туда задачу
         loop = asyncio.get_event_loop()
         if loop.is_running():
-            asyncio.run_coroutine_threadsafe(_send(), loop)
+            asyncio.run_coroutine_threadsafe(_send_to_all(), loop)
         else:
-            loop.run_until_complete(_send())
+            loop.run_until_complete(_send_to_all())
     except RuntimeError:
-        # Если в потоке нет loop — создаём новый
-        asyncio.run(_send())
+        asyncio.run(_send_to_all())
     except Exception as e:
         logger.error(f"Ошибка отправки: {e}")
 
@@ -285,8 +288,8 @@ def check_and_book():
 def monitoring_loop():
     logger.info("Цикл мониторинга запущен")
     while True:
-        if not target_chat_id:
-            logger.info("Жду, пока @snak777 напишет боту /start ...")
+        if not target_chat_ids:
+            logger.info("Жду, пока @snak777 или @jaydayoungan1 напишет боту /start ...")
             time.sleep(15)
             continue
 
@@ -294,19 +297,21 @@ def monitoring_loop():
         result, success = check_and_book()
         now = datetime.now().strftime("%d.%m %H:%M")
 
+        tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
+
         if success:
             msg = (
                 f"🎉 <b>СЛОТ ЗАБРОНИРОВАН!</b>\n\n"
                 f"{result}\n\n"
                 f"Время: {now}\n"
-                f"@{TARGET_USERNAME} — проверь почту {EMAIL}!"
+                f"{tags} — проверь почту {EMAIL}!"
             )
         elif "СЛОТЫ ОБНАРУЖЕНЫ" in result or "Найдена доступная дата" in result:
             msg = (
                 f"🚨 <b>СЛОТЫ ПОЯВИЛИСЬ!</b>\n\n"
                 f"{result}\n\n"
                 f"Время: {now}\n"
-                f"@{TARGET_USERNAME} — проверь сайт вручную, если бронь не прошла."
+                f"{tags} — проверь сайт вручную, если бронь не прошла."
             )
         else:
             msg = f"📋 Отчёт {now}\n{result}"
@@ -319,18 +324,17 @@ def monitoring_loop():
 
 
 def main():
-    load_chat_id()
+    load_chat_ids()
 
     application = Application.builder().token(TELEGRAM_TOKEN).build()
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, any_message))
 
-    # Запускаем мониторинг в отдельном потоке
     monitor_thread = threading.Thread(target=monitoring_loop, daemon=True)
     monitor_thread.start()
 
-    logger.info("Бот запущен. Жду /start от @snak777")
-    print("Бот запущен. Напиши ему /start с аккаунта @snak777")
+    logger.info("Бот запущен. Жду /start от @snak777 или @jaydayoungan1")
+    print("Бот запущен. Напиши ему /start с аккаунта @snak777 или @jaydayoungan1")
 
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
