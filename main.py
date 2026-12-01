@@ -8,24 +8,19 @@
 - Заполняет форму данными:
   Имя: Сергей
   Фамилия: Сенин
-  Email: ser49200960@gmail.com
+  Email: helpersnak@gmail.com
   Телефон: +79121259141
-- Если слоты появились — пытается сразу забронировать первый доступный
+- Если слоты появились — бронирует самую раннюю дату и самое раннее время
 - Подробно логирует все действия (консоль + файл visa_bot_logs.txt + Telegram)
 - Работает по username @snak777 и @jaydayoungan1
 - Время по МСК
 - Интервал: 40 сек обычно, 15 сек по понедельникам 08:30–10:30 МСК
-- Стабильный Chrome под контейнеры / Bothost
-
-Запуск:
-1. pip install selenium python-telegram-bot requests
-2. python latvia_visa_bot_advanced.py
-3. Напиши боту /start с аккаунта @snak777 или @jaydayoungan1
 """
 
 import time
 import logging
 import os
+import re
 import requests
 from datetime import datetime, timezone, timedelta
 from selenium import webdriver
@@ -49,8 +44,8 @@ CHAT_ID_FILE = "saved_chat_id.txt"
 
 MSK = timezone(timedelta(hours=3))
 
-INTERVAL_NORMAL = 40   # обычное время
-INTERVAL_PEAK = 15     # понедельник 08:30–10:30
+INTERVAL_NORMAL = 40
+INTERVAL_PEAK = 15
 # ===================================================
 
 logging.basicConfig(
@@ -127,7 +122,6 @@ async def any_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def send_message(text: str):
-    """Отправка без HTML — не ломается на ошибках."""
     if not target_chat_ids:
         logger.warning("chat_id ещё не известны — сообщение не отправлено")
         return
@@ -145,7 +139,6 @@ def send_message(text: str):
 
 
 def create_driver():
-    """Стабильный Chrome для контейнеров (Bothost и т.п.)."""
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
@@ -171,9 +164,18 @@ def create_driver():
     return driver
 
 
+def parse_time_to_minutes(text: str) -> int:
+    """Превращает '09:30' или '9:30' в минуты от полуночи для сортировки."""
+    match = re.search(r"(\d{1,2}):(\d{2})", text)
+    if match:
+        return int(match.group(1)) * 60 + int(match.group(2))
+    return 9999
+
+
 def try_book_slot(driver) -> str:
     report = []
     try:
+        # Берём все доступные даты и сортируем по значению data-date (самая ранняя первая)
         available_dates = driver.find_elements(
             By.CSS_SELECTOR,
             "td[data-date]:not(.cal-outside)"
@@ -183,14 +185,18 @@ def try_book_slot(driver) -> str:
         if not available_dates:
             return "Слотов нет."
 
+        # Сортируем по дате — самая ранняя первая
+        available_dates.sort(key=lambda el: el.get_attribute("data-date"))
+
         first_date = available_dates[0]
         date_value = first_date.get_attribute("data-date")
-        report.append(f"Найдена доступная дата: {date_value}")
+        report.append(f"Самая ранняя дата: {date_value}")
         logger.info(f"Кликаю по дате: {date_value}")
 
         driver.execute_script("arguments[0].click();", first_date)
         time.sleep(3)
 
+        # Ищем слоты времени
         time_slots = driver.find_elements(
             By.CSS_SELECTOR,
             ".time-slot, .slot, button.time, [class*='time'], input[type='radio']"
@@ -199,11 +205,18 @@ def try_book_slot(driver) -> str:
             time_slots = driver.find_elements(By.CSS_SELECTOR, "button:not([disabled])")
 
         if time_slots:
-            first_time = time_slots[0]
-            time_text = first_time.text or first_time.get_attribute("value") or "неизвестно"
-            report.append(f"Выбран слот времени: {time_text}")
+            # Сортируем по времени — самое раннее первое
+            time_slots_with_text = []
+            for slot in time_slots:
+                txt = slot.text or slot.get_attribute("value") or ""
+                time_slots_with_text.append((slot, txt, parse_time_to_minutes(txt)))
+
+            time_slots_with_text.sort(key=lambda x: x[2])
+            earliest_slot, time_text, _ = time_slots_with_text[0]
+
+            report.append(f"Самое раннее время: {time_text or 'неизвестно'}")
             logger.info(f"Кликаю по времени: {time_text}")
-            driver.execute_script("arguments[0].click();", first_time)
+            driver.execute_script("arguments[0].click();", earliest_slot)
             time.sleep(2)
         else:
             report.append("Времена не найдены.")
@@ -281,7 +294,7 @@ def check_and_book():
             logger.info("Слотов нет")
             return "Слотов нет", False
 
-        log_lines.append(f"СЛОТЫ ОБНАРУЖЕНЫ! Найдено дат: {len(available_dates)}. Начинаю бронирование...")
+        log_lines.append(f"СЛОТЫ ОБНАРУЖЕНЫ! Найдено дат: {len(available_dates)}. Бронирую самую раннюю...")
         logger.warning(f"СЛОТЫ ОБНАРУЖЕНЫ — {len(available_dates)} дат")
         booking_report = try_book_slot(driver)
         log_lines.append(booking_report)
@@ -329,7 +342,7 @@ def monitoring_loop():
                 f"Время: {now} MSK\n"
                 f"{tags} — проверь почту {EMAIL}!"
             )
-        elif "Найдена доступная дата" in result or "СЛОТЫ ОБНАРУЖЕНЫ" in result:
+        elif "Самая ранняя дата" in result or "СЛОТЫ ОБНАРУЖЕНЫ" in result:
             msg = (
                 f"🚨 СЛОТЫ ПОЯВИЛИСЬ!\n\n"
                 f"{result}\n\n"
