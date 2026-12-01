@@ -1,34 +1,23 @@
 #!/usr/bin/env python3
 """
-Продвинутый бот мониторинга + автобронирования слотов на визу
-Посольство Латвии в Москве — https://pieraksts.mfa.gov.lv/ru/moskva
+Следит за окошками на визу в посольстве Латвии в Москве
+и пишет в Telegram, когда появляется свободная дата.
 
-Что делает:
-- Проверяет наличие свободных слотов на «Оформление визы»
-- Заполняет форму данными:
-  Имя: Сергей
-  Фамилия: Сенин
-  Email: helpersnak@gmail.com
-  Телефон: +79121259141
-- Если слоты появились — бронирует самую раннюю дату и самое раннее время
-- Подробно логирует все действия (консоль + файл visa_bot_logs.txt + Telegram)
-- Работает по username @snak777 и @jaydayoungan1
-- Время по МСК
-- Интервал: 40 сек обычно, 15 сек по понедельникам 08:30–10:30 МСК
+Сам ничего не бронирует. Запись только вручную:
+https://pieraksts.mfa.gov.lv/ru/moskva
 """
 
-import time
+import json
 import logging
 import os
 import re
-import requests
-from datetime import datetime, timezone, timedelta
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.common.by import By
-from telegram import Bot, Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import http.cookiejar
+from datetime import datetime, timedelta, timezone
 
 # ==================== НАСТРОЙКИ ====================
 TELEGRAM_TOKEN = "9034548469:AAGV6t33PqhbJNhfg3A-UG8RiBHjisov92w"
@@ -39,13 +28,20 @@ LAST_NAME = "Сенин"
 EMAIL = "helpersnak@gmail.com"
 PHONE = "+79121259141"
 
-LOG_FILE = "visa_bot_logs.txt"
-CHAT_ID_FILE = "saved_chat_id.txt"
+BASE = "https://pieraksts.mfa.gov.lv"
+START_URL = BASE + "/ru/moskva"
+VISA_LABEL = "Оформление визы"
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(ROOT, "visa_bot_logs.txt")
+CHAT_ID_FILE = os.path.join(ROOT, "saved_chat_id.txt")
 
 MSK = timezone(timedelta(hours=3))
-
 INTERVAL_NORMAL = 40
 INTERVAL_PEAK = 15
+# Повтор того же списка дат, чтобы не пропустить, но не чаще раза в 10 минут.
+REPEAT_ALERT_SEC = 10 * 60
+ERROR_ALERT_SEC = 30 * 60
 # ===================================================
 
 logging.basicConfig(
@@ -54,396 +50,364 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[
         logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler()
-    ]
+        logging.StreamHandler(),
+    ],
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("visa-notify")
 
-bot = Bot(token=TELEGRAM_TOKEN)
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+
+_lock = threading.Lock()
 target_chat_ids = []
+state = {
+    "dates": [],
+    "alerted_at": 0.0,
+    "error": None,
+    "error_alerted_at": 0.0,
+    "checked_at": None,
+}
 
 
-def get_msk_now() -> datetime:
+def msk_now() -> datetime:
     return datetime.now(MSK)
 
 
 def get_interval() -> int:
-    now = get_msk_now()
+    now = msk_now()
     if now.weekday() == 0:
-        peak_start = now.replace(hour=8, minute=30, second=0, microsecond=0)
-        peak_end = now.replace(hour=10, minute=30, second=0, microsecond=0)
-        if peak_start <= now <= peak_end:
+        start = now.replace(hour=8, minute=30, second=0, microsecond=0)
+        end = now.replace(hour=10, minute=30, second=0, microsecond=0)
+        if start <= now <= end:
             return INTERVAL_PEAK
     return INTERVAL_NORMAL
 
 
 def load_chat_ids():
     global target_chat_ids
-    if os.path.exists(CHAT_ID_FILE):
-        try:
-            with open(CHAT_ID_FILE, "r") as f:
-                data = f.read().strip()
-                if data:
-                    target_chat_ids = [int(x) for x in data.split(",") if x.strip()]
-            logger.info(f"Загружены сохранённые chat_id: {target_chat_ids}")
-        except Exception:
-            pass
+    if not os.path.exists(CHAT_ID_FILE):
+        return
+    try:
+        raw = open(CHAT_ID_FILE, encoding="utf-8").read().strip()
+        if raw:
+            target_chat_ids = [int(x) for x in raw.split(",") if x.strip()]
+        logger.info("Загружены chat_id: %s", target_chat_ids)
+    except Exception:
+        logger.exception("Не прочитал %s", CHAT_ID_FILE)
 
 
 def save_chat_id(chat_id: int):
-    global target_chat_ids
-    if chat_id not in target_chat_ids:
+    with _lock:
+        if chat_id in target_chat_ids:
+            return
         target_chat_ids.append(chat_id)
-        with open(CHAT_ID_FILE, "w") as f:
-            f.write(",".join(str(cid) for cid in target_chat_ids))
-        logger.info(f"Сохранён chat_id: {chat_id}. Все: {target_chat_ids}")
+        with open(CHAT_ID_FILE, "w", encoding="utf-8") as f:
+            f.write(",".join(str(x) for x in target_chat_ids))
+    logger.info("Сохранён chat_id %s", chat_id)
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    username = (user.username or "").lower()
-    if username in [u.lower() for u in TARGET_USERNAMES]:
-        save_chat_id(update.effective_chat.id)
-        await update.message.reply_text(
-            f"✅ Привет, @{username}!\n"
-            "Бот запомнил тебя. Теперь буду присылать отчёты о слотах на визу."
-        )
-        logger.info(f"Пользователь @{username} авторизован, chat_id={update.effective_chat.id}")
-    else:
-        await update.message.reply_text("Этот бот только для @snak777 и @jaydayoungan1.")
+def chats():
+    with _lock:
+        return list(target_chat_ids)
 
 
-async def any_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    username = (user.username or "").lower()
-    if username in [u.lower() for u in TARGET_USERNAMES] and update.effective_chat.id not in target_chat_ids:
-        save_chat_id(update.effective_chat.id)
-        await update.message.reply_text("✅ Чат сохранён. Мониторинг запущен.")
+def tg(method: str, timeout: int = 20, **params):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
+    data = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}).encode()
+    req = urllib.request.Request(url, data=data)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode())
+    if not body.get("ok"):
+        raise RuntimeError(body)
+    return body["result"]
 
 
-def send_message(text: str):
-    if not target_chat_ids:
-        logger.warning("chat_id ещё не известны — сообщение не отправлено")
+def send_message(text: str, chat_id=None):
+    ids = [chat_id] if chat_id is not None else chats()
+    if not ids:
+        logger.warning("chat_id ещё нет, сообщение не отправлено")
         return
-    for chat_id in target_chat_ids:
+    for cid in ids:
         try:
-            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-            payload = {"chat_id": chat_id, "text": text[:4000]}
-            r = requests.post(url, json=payload, timeout=15)
-            if r.status_code == 200:
-                logger.info(f"Сообщение отправлено в {chat_id}")
-            else:
-                logger.error(f"Ошибка отправки в {chat_id}: {r.text}")
-        except Exception as e:
-            logger.error(f"Не удалось отправить сообщение в {chat_id}: {e}")
+            tg("sendMessage", chat_id=cid, text=text[:4000])
+            logger.info("Сообщение отправлено в %s", cid)
+        except Exception as exc:
+            logger.error("Не отправилось в %s: %s", cid, exc)
 
 
-def create_driver():
-    options = Options()
-    options.add_argument("--headless=new")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--disable-software-rasterizer")
-    options.add_argument("--disable-extensions")
-    options.add_argument("--disable-background-networking")
-    options.add_argument("--disable-sync")
-    options.add_argument("--disable-translate")
-    options.add_argument("--no-first-run")
-    options.add_argument("--disable-default-apps")
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_argument("--disable-setuid-sandbox")
-    options.add_argument("--window-size=1280,720")
-    options.add_argument("--disable-features=VizDisplayCompositor")
-    options.add_argument(
-        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+def _csrf(html: str) -> str:
+    match = re.search(r'name="_csrf-mfa-scheduler"\s+value="([^"]+)"', html)
+    if not match:
+        raise RuntimeError("Сайт не отдал форму записи")
+    return match.group(1)
+
+
+def _visa_service_id(html: str) -> str:
+    match = re.search(
+        r'<label[^>]*for="([^"]+)"[^>]*>\s*Оформление визы',
+        html,
+        re.I,
     )
-    driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(40)
-    return driver
+    if not match:
+        if re.search(r'value="625"', html):
+            return "625"
+        raise RuntimeError("На странице нет услуги «Оформление визы»")
+    field_id = match.group(1)
+    tag = re.search(rf'<input\b[^>]*id="{re.escape(field_id)}"[^>]*>', html)
+    if not tag:
+        raise RuntimeError("Не нашёл чекбокс услуги")
+    value = re.search(r'value="(\d+)"', tag.group(0))
+    if not value:
+        raise RuntimeError("У чекбокса визы нет value")
+    return value.group(1)
 
 
-def parse_time_to_minutes(text: str) -> int:
-    """Превращает '09:30' или '9:30' в минуты от полуночи для сортировки."""
-    match = re.search(r"(\d{1,2}):(\d{2})", text)
-    if match:
-        return int(match.group(1)) * 60 + int(match.group(2))
-    return 9999
+def _dates_from_payload(raw: bytes) -> list:
+    data = json.loads(raw.decode())
+    found = []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, str):
+                found.extend(re.findall(r"\d{4}-\d{2}-\d{2}", item))
+            elif isinstance(item, dict):
+                blob = json.dumps(item, ensure_ascii=False)
+                found.extend(re.findall(r"\d{4}-\d{2}-\d{2}", blob))
+    elif isinstance(data, str):
+        found.extend(re.findall(r"\d{4}-\d{2}-\d{2}", data))
+    elif isinstance(data, dict):
+        found.extend(re.findall(r"\d{4}-\d{2}-\d{2}", json.dumps(data)))
+    return sorted(set(found))
 
 
-def try_book_slot(driver) -> str:
-    report = []
-    try:
-        # Берём все доступные даты и сортируем по значению data-date (самая ранняя первая)
-        available_dates = driver.find_elements(
-            By.CSS_SELECTOR,
-            "td[data-date]:not(.cal-outside)"
-        )
-        available_dates = [d for d in available_dates if d.get_attribute("data-date")]
+class SlotChecker:
+    def __init__(self, first_name, last_name, email, phone):
+        self.first_name = first_name
+        self.last_name = last_name
+        self.email = email
+        self.phone = phone
+        jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
-        if not available_dates:
-            return "Слотов нет."
-
-        # Сортируем по дате — самая ранняя первая
-        available_dates.sort(key=lambda el: el.get_attribute("data-date"))
-
-        first_date = available_dates[0]
-        date_value = first_date.get_attribute("data-date")
-        report.append(f"Самая ранняя дата: {date_value}")
-        logger.info(f"Кликаю по дате: {date_value}")
-
-        driver.execute_script("arguments[0].click();", first_date)
-        time.sleep(3)
-
-        # Ищем слоты времени
-        time_slots = driver.find_elements(
-            By.CSS_SELECTOR,
-            ".time-slot, .slot, button.time, [class*='time'], input[type='radio']"
-        )
-        if not time_slots:
-            time_slots = driver.find_elements(By.CSS_SELECTOR, "button:not([disabled])")
-
-        if time_slots:
-            # Сортируем по времени — самое раннее первое
-            time_slots_with_text = []
-            for slot in time_slots:
-                txt = slot.text or slot.get_attribute("value") or ""
-                time_slots_with_text.append((slot, txt, parse_time_to_minutes(txt)))
-
-            time_slots_with_text.sort(key=lambda x: x[2])
-            earliest_slot, time_text, _ = time_slots_with_text[0]
-
-            report.append(f"Самое раннее время: {time_text or 'неизвестно'}")
-            logger.info(f"Кликаю по времени: {time_text}")
-            driver.execute_script("arguments[0].click();", earliest_slot)
-            time.sleep(2)
+    def _request(self, url, data=None, referer=None, xhr=False, timeout=40):
+        headers = {"User-Agent": UA, "Accept-Language": "ru,en;q=0.8"}
+        if referer:
+            headers["Referer"] = referer
+        if data is not None:
+            headers["Origin"] = BASE
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            body = urllib.parse.urlencode(data, doseq=True).encode()
         else:
-            report.append("Времена не найдены.")
-
-        confirm_buttons = driver.find_elements(
-            By.CSS_SELECTOR,
-            "button.btn-next-step, button[type='submit']"
-        )
-        if confirm_buttons:
-            btn = confirm_buttons[0]
-            report.append("Нажимаю кнопку подтверждения...")
-            logger.info("Нажимаю кнопку подтверждения брони")
-            driver.execute_script("arguments[0].disabled = false; arguments[0].click();", btn)
-            time.sleep(5)
-
-            final_text = driver.find_element(By.TAG_NAME, "body").text
-            report.append(f"Финальная страница:\n{final_text[:800]}")
-
-            if any(word in final_text.lower() for word in ["успешно", "подтвержден", "забронирован", "success", "booked"]):
-                report.append("✅ БРОНИРОВАНИЕ УСПЕШНО!")
-            else:
-                report.append("⚠️ Бронирование отправлено, но подтверждение не распознано. Проверь почту и сайт.")
-        else:
-            report.append("Кнопка подтверждения не найдена.")
-
-    except Exception as e:
-        report.append(f"Ошибка при попытке брони: {e}")
-        logger.exception("Ошибка в try_book_slot")
-
-    return "\n".join(report)
-
-
-def check_and_book():
-    driver = None
-    log_lines = []
-    now = get_msk_now().strftime("%Y-%m-%d %H:%M:%S")
-    log_lines.append(f"\n{'='*50}\nПроверка: {now} MSK")
-
-    try:
-        driver = create_driver()
-        driver.get("https://pieraksts.mfa.gov.lv/ru/moskva")
-        time.sleep(2)
-        log_lines.append("Страница открыта")
-
-        driver.find_element(By.NAME, "Persons[0][first_name]").send_keys(FIRST_NAME)
-        driver.find_element(By.NAME, "Persons[0][last_name]").send_keys(LAST_NAME)
-        driver.find_element(By.NAME, "e_mail").send_keys(EMAIL)
-        driver.find_element(By.NAME, "e_mail_repeat").send_keys(EMAIL)
-        driver.find_element(By.NAME, "phone").send_keys(PHONE)
-        driver.find_element(By.CSS_SELECTOR, "button.btn-next-step").click()
-        time.sleep(3)
-        log_lines.append("Шаг 1 (личные данные) пройден")
-
-        driver.find_element(By.CSS_SELECTOR, ".js-services").click()
-        time.sleep(1)
-        cb = driver.find_element(By.CSS_SELECTOR, "input[value='625']")
-        driver.execute_script(
-            "arguments[0].checked = true; arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
-            cb
-        )
-        time.sleep(1)
-        next_btn = driver.find_element(By.CSS_SELECTOR, "button.btn-next-step")
-        driver.execute_script("arguments[0].disabled = false; arguments[0].click();", next_btn)
-        time.sleep(5)
-        log_lines.append("Шаг 2 (выбор услуги «Оформление визы») пройден")
-
-        def has_no_slots_text():
-            body_text = driver.find_element(By.TAG_NAME, "body").text
-            no_slots_phrases = [
-                "visi pieejamie laiki ir aizņemti",
-                "все доступные времена заняты",
-                "нет свободных",
-                "aizņemti",
-            ]
-            return any(phrase.lower() in body_text.lower() for phrase in no_slots_phrases)
-
-        def get_available_dates():
-            dates = driver.find_elements(By.CSS_SELECTOR, "td[data-date]:not(.cal-outside)")
-            return [d for d in dates if d.get_attribute("data-date")]
-
-        # === Текущий месяц ===
-        if has_no_slots_text():
-            log_lines.append("Текущий месяц: слотов нет.")
-        else:
-            dates = get_available_dates()
-            if dates:
-                log_lines.append(f"Текущий месяц: найдено дат: {len(dates)}. Бронирую...")
-                logger.warning(f"СЛОТЫ в текущем месяце — {len(dates)} дат")
-                booking_report = try_book_slot(driver)
-                log_lines.append(booking_report)
-                success = "УСПЕШНО" in booking_report.upper() or "забронирован" in booking_report.lower()
-                return booking_report, success
-
-        # === Следующий месяц ===
+            body = None
+        if xhr:
+            headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
+            headers["X-Requested-With"] = "XMLHttpRequest"
+        req = urllib.request.Request(url, data=body, headers=headers)
         try:
-            # Ищем кнопку «вперёд» (обычно > или стрелка)
-            next_month_btns = driver.find_elements(
-                By.CSS_SELECTOR,
-                ".cal-next, .next, [class*='next'], button, a"
-            )
-            clicked = False
-            for btn in next_month_btns:
-                txt = (btn.text or "").strip()
-                if txt in (">", "›", "»", "Next") or "next" in (btn.get_attribute("class") or "").lower():
-                    driver.execute_script("arguments[0].click();", btn)
-                    clicked = True
-                    break
-            if not clicked and next_month_btns:
-                # запасной вариант — кликаем последний найденный элемент с >
-                for btn in next_month_btns:
-                    if ">" in (btn.text or ""):
-                        driver.execute_script("arguments[0].click();", btn)
-                        clicked = True
-                        break
+            with self.opener.open(req, timeout=timeout) as resp:
+                return resp.geturl(), resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:180].decode("utf-8", "replace")
+            raise RuntimeError(f"Сайт ответил HTTP {exc.code}: {detail}") from exc
 
-            if clicked:
-                time.sleep(3)
-                log_lines.append("Перешёл на следующий месяц.")
-
-                if has_no_slots_text():
-                    log_lines.append("Следующий месяц: слотов нет.")
-                else:
-                    dates = get_available_dates()
-                    if dates:
-                        log_lines.append(f"Следующий месяц: найдено дат: {len(dates)}. Бронирую...")
-                        logger.warning(f"СЛОТЫ в следующем месяце — {len(dates)} дат")
-                        booking_report = try_book_slot(driver)
-                        log_lines.append(booking_report)
-                        success = "УСПЕШНО" in booking_report.upper() or "забронирован" in booking_report.lower()
-                        return booking_report, success
-                    else:
-                        log_lines.append("Следующий месяц: слотов нет.")
-
-                # Возврат на текущий месяц
-                prev_btns = driver.find_elements(
-                    By.CSS_SELECTOR,
-                    ".cal-prev, .prev, [class*='prev'], button, a"
-                )
-                for btn in prev_btns:
-                    txt = (btn.text or "").strip()
-                    if txt in ("<", "‹", "«", "Prev") or "prev" in (btn.get_attribute("class") or "").lower():
-                        driver.execute_script("arguments[0].click();", btn)
-                        time.sleep(2)
-                        log_lines.append("Вернулся на текущий месяц.")
-                        break
+    def _months(self, last_day: str):
+        now = msk_now()
+        year, month = now.year, now.month
+        try:
+            end = datetime.strptime(last_day[:10], "%Y-%m-%d")
+        except ValueError:
+            end = now + timedelta(days=70)
+        limit = 0
+        while limit < 8 and (year, month) <= (end.year, end.month):
+            yield year, month
+            limit += 1
+            if month == 12:
+                year, month = year + 1, 1
             else:
-                log_lines.append("Не нашёл кнопку перехода на следующий месяц.")
+                month += 1
 
-        except Exception as e:
-            log_lines.append(f"Ошибка при проверке следующего месяца: {e}")
+    def check(self) -> list:
+        final, raw = self._request(START_URL)
+        html = raw.decode("utf-8", "replace")
+        final, raw = self._request(
+            final,
+            data={
+                "_csrf-mfa-scheduler": _csrf(html),
+                "branch_office_id": "22",
+                "Persons[0][first_name]": self.first_name,
+                "Persons[0][last_name]": self.last_name,
+                "e_mail": self.email,
+                "e_mail_repeat": self.email,
+                "phone": self.phone,
+            },
+            referer=START_URL,
+        )
+        html = raw.decode("utf-8", "replace")
+        if "mfa-form2" not in html:
+            raise RuntimeError("Не открылся шаг выбора услуги")
+        service_id = _visa_service_id(html)
+        logger.info("Услуга «%s», id=%s", VISA_LABEL, service_id)
 
-        log_lines.append("Слотов нет.")
-        logger.info("Слотов нет")
-        return "Слотов нет", False
+        step3, raw = self._request(
+            final,
+            data={
+                "_csrf-mfa-scheduler": _csrf(html),
+                "Persons[0][service_ids][]": service_id,
+            },
+            referer=final,
+        )
+        html = raw.decode("utf-8", "replace")
+        if "step3" not in step3 and "mfa-form3" not in html:
+            raise RuntimeError("Не открылся календарь")
 
-    except Exception as e:
-        err = f"Критическая ошибка: {e}"
-        log_lines.append(err)
-        logger.exception("Ошибка в check_and_book")
-        return err, False
-    finally:
-        if driver:
+        _status, last_raw = self._request(
+            BASE + "/ru/calendar/last-available-date",
+            referer=step3,
+            xhr=True,
+        )
+        last_day = json.loads(last_raw.decode())
+        if not isinstance(last_day, str):
+            last_day = str(last_day)
+        logger.info("Календарь открыт до %s", last_day)
+
+        dates = []
+        for year, month in self._months(last_day):
+            _url, payload = self._request(
+                f"{BASE}/ru/calendar/available-month-dates?year={year}&month={month}",
+                referer=step3,
+                xhr=True,
+            )
+            month_dates = _dates_from_payload(payload)
+            logger.info("%04d-%02d: %s", year, month, month_dates or "пусто")
+            dates.extend(month_dates)
+        return sorted(set(dates))
+
+
+def format_found(dates) -> str:
+    shown = dates[:25]
+    extra = len(dates) - len(shown)
+    lines = "\n".join(f"• {d}" for d in shown)
+    if extra > 0:
+        lines += f"\n• и ещё {extra}"
+    tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
+    now = msk_now().strftime("%d.%m %H:%M")
+    return (
+        "Окошко на визу появилось. Можно записываться.\n\n"
+        f"{lines}\n\n"
+        "Бот сам НЕ записывает. Открой сайт и забронируй вручную:\n"
+        f"{START_URL}\n\n"
+        f"{now} МСК\n{tags}"
+    )
+
+
+def format_gone() -> str:
+    now = msk_now().strftime("%d.%m %H:%M")
+    return f"Окошки на визу снова разобрали. Свободных дат нет.\n{now} МСК"
+
+
+def format_status() -> str:
+    when = state["checked_at"] or "ещё не проверял"
+    if state["error"]:
+        return f"Последняя проверка {when} МСК упала:\n{state['error']}"
+    if state["dates"]:
+        return "Сейчас есть даты:\n" + "\n".join(state["dates"][:25]) + f"\nПроверка: {when} МСК"
+    return f"Свободных дат нет.\nПоследняя проверка: {when} МСК"
+
+
+def handle_update(update):
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    user = message.get("from") or {}
+    username = (user.get("username") or "").lower()
+    text = (message.get("text") or "").strip()
+    chat_id = chat.get("id")
+    if not chat_id or username not in [u.lower() for u in TARGET_USERNAMES]:
+        if chat_id and text:
             try:
-                driver.quit()
+                tg("sendMessage", chat_id=chat_id, text="Этот бот только для @snak777 и @jaydayoungan1.")
             except Exception:
-                pass
-        time.sleep(2)
-        full_log = "\n".join(log_lines)
-        logger.info(full_log)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(full_log + "\n")
+                logger.exception("Отказ чужому пользователю")
+        return
+    save_chat_id(chat_id)
+    if text.startswith("/start"):
+        send_message(
+            "Привет. Буду писать, только когда появится окошко на визу.\n"
+            "Сам не записываю. Команда /status — что было на последней проверке.",
+            chat_id=chat_id,
+        )
+    elif text.startswith("/status"):
+        send_message(format_status(), chat_id=chat_id)
+    else:
+        send_message("Слежу за окошками. /status — последняя проверка.", chat_id=chat_id)
+
+
+def telegram_loop():
+    offset = None
+    while True:
+        try:
+            params = {"timeout": 25}
+            if offset is not None:
+                params["offset"] = offset
+            updates = tg("getUpdates", timeout=40, **params)
+            for update in updates:
+                offset = update["update_id"] + 1
+                handle_update(update)
+        except Exception:
+            logger.exception("Telegram getUpdates")
+            time.sleep(5)
 
 
 def monitoring_loop():
-    logger.info("Цикл мониторинга запущен")
+    logger.info("Мониторинг запущен, бронь отключена")
     while True:
-        if not target_chat_ids:
-            logger.info("Жду, пока @snak777 или @jaydayoungan1 напишет боту /start ...")
+        if not chats():
+            logger.info("Жду /start от @snak777 или @jaydayoungan1")
             time.sleep(15)
             continue
 
         interval = get_interval()
-        start = time.time()
-        result, success = check_and_book()
-        now = get_msk_now().strftime("%d.%m %H:%M")
+        started = time.time()
+        try:
+            dates = SlotChecker(FIRST_NAME, LAST_NAME, EMAIL, PHONE).check()
+            state["error"] = None
+            state["checked_at"] = msk_now().strftime("%d.%m %H:%M:%S")
+            if dates:
+                changed = dates != state["dates"]
+                stale = time.time() - state["alerted_at"] >= REPEAT_ALERT_SEC
+                if changed or stale:
+                    send_message(format_found(dates))
+                    state["dates"] = dates
+                    state["alerted_at"] = time.time()
+                else:
+                    logger.info("Те же даты, повторно не пишу: %s", dates)
+            else:
+                if state["dates"]:
+                    send_message(format_gone())
+                state["dates"] = []
+                logger.info("Свободных дат нет")
+        except Exception as exc:
+            state["error"] = str(exc)
+            state["checked_at"] = msk_now().strftime("%d.%m %H:%M:%S")
+            logger.exception("Проверка слотов")
+            if time.time() - state["error_alerted_at"] >= ERROR_ALERT_SEC:
+                send_message(f"Проверка слотов сломалась, бронь не ставил.\n{exc}")
+                state["error_alerted_at"] = time.time()
 
-        tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
-
-        if success:
-            msg = (
-                f"🎉 СЛОТ ЗАБРОНИРОВАН!\n\n"
-                f"{result}\n\n"
-                f"Время: {now} MSK\n"
-                f"{tags} — проверь почту {EMAIL}!"
-            )
-        elif "Самая ранняя дата" in result or "СЛОТЫ ОБНАРУЖЕНЫ" in result:
-            msg = (
-                f"🚨 СЛОТЫ ПОЯВИЛИСЬ!\n\n"
-                f"{result}\n\n"
-                f"Время: {now} MSK\n"
-                f"{tags} — проверь сайт вручную, если бронь не прошла."
-            )
-        else:
-            msg = f"📋 Отчёт {now} MSK\n{result}"
-
-        send_message(msg)
-
-        elapsed = time.time() - start
-        sleep_time = max(5, interval - elapsed)
-        logger.info(f"Следующая проверка через {sleep_time:.0f} сек (интервал {interval} сек)")
-        time.sleep(sleep_time)
+        sleep_for = max(5, interval - (time.time() - started))
+        logger.info("Следующая проверка через %.0f сек", sleep_for)
+        time.sleep(sleep_for)
 
 
 def main():
     load_chat_ids()
-
-    application = Application.builder().token(TELEGRAM_TOKEN).build()
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, any_message))
-
-    monitor_thread = threading.Thread(target=monitoring_loop, daemon=True)
-    monitor_thread.start()
-
-    logger.info("Бот запущен. Жду /start от @snak777 или @jaydayoungan1")
-    print("Бот запущен. Напиши ему /start с аккаунта @snak777 или @jaydayoungan1")
-
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    threading.Thread(target=telegram_loop, daemon=True).start()
+    if chats():
+        send_message(
+            "Слежу за окошками на визу (Москва). Сам не записываю.\n"
+            "Напишу, когда появится дата. /status — что на сайте сейчас."
+        )
+    monitoring_loop()
 
 
 if __name__ == "__main__":
