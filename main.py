@@ -283,39 +283,94 @@ def check_and_book():
         time.sleep(5)
         log_lines.append("Шаг 2 (выбор услуги «Оформление визы») пройден")
 
-        body_text = driver.find_element(By.TAG_NAME, "body").text
+        def has_no_slots_text():
+            body_text = driver.find_element(By.TAG_NAME, "body").text
+            no_slots_phrases = [
+                "visi pieejamie laiki ir aizņemti",
+                "все доступные времена заняты",
+                "нет свободных",
+                "aizņemti",
+            ]
+            return any(phrase.lower() in body_text.lower() for phrase in no_slots_phrases)
 
-        # Сначала проверяем явные фразы «нет слотов»
-        no_slots_phrases = [
-            "visi pieejamie laiki ir aizņemti",
-            "все доступные времена заняты",
-            "нет свободных",
-            "aizņemti",
-        ]
-        if any(phrase.lower() in body_text.lower() for phrase in no_slots_phrases):
-            log_lines.append("Слотов нет (найдена фраза о занятости).")
-            logger.info("Слотов нет")
-            return "Слотов нет", False
+        def get_available_dates():
+            dates = driver.find_elements(By.CSS_SELECTOR, "td[data-date]:not(.cal-outside)")
+            return [d for d in dates if d.get_attribute("data-date")]
 
-        # Потом проверяем реальные кликабельные даты
-        available_dates = driver.find_elements(
-            By.CSS_SELECTOR,
-            "td[data-date]:not(.cal-outside)"
-        )
-        available_dates = [d for d in available_dates if d.get_attribute("data-date")]
+        # === Текущий месяц ===
+        if has_no_slots_text():
+            log_lines.append("Текущий месяц: слотов нет.")
+        else:
+            dates = get_available_dates()
+            if dates:
+                log_lines.append(f"Текущий месяц: найдено дат: {len(dates)}. Бронирую...")
+                logger.warning(f"СЛОТЫ в текущем месяце — {len(dates)} дат")
+                booking_report = try_book_slot(driver)
+                log_lines.append(booking_report)
+                success = "УСПЕШНО" in booking_report.upper() or "забронирован" in booking_report.lower()
+                return booking_report, success
 
-        if not available_dates:
-            log_lines.append("Слотов нет.")
-            logger.info("Слотов нет")
-            return "Слотов нет", False
+        # === Следующий месяц ===
+        try:
+            # Ищем кнопку «вперёд» (обычно > или стрелка)
+            next_month_btns = driver.find_elements(
+                By.CSS_SELECTOR,
+                ".cal-next, .next, [class*='next'], button, a"
+            )
+            clicked = False
+            for btn in next_month_btns:
+                txt = (btn.text or "").strip()
+                if txt in (">", "›", "»", "Next") or "next" in (btn.get_attribute("class") or "").lower():
+                    driver.execute_script("arguments[0].click();", btn)
+                    clicked = True
+                    break
+            if not clicked and next_month_btns:
+                # запасной вариант — кликаем последний найденный элемент с >
+                for btn in next_month_btns:
+                    if ">" in (btn.text or ""):
+                        driver.execute_script("arguments[0].click();", btn)
+                        clicked = True
+                        break
 
-        log_lines.append(f"СЛОТЫ ОБНАРУЖЕНЫ! Найдено дат: {len(available_dates)}. Бронирую самую раннюю...")
-        logger.warning(f"СЛОТЫ ОБНАРУЖЕНЫ — {len(available_dates)} дат")
-        booking_report = try_book_slot(driver)
-        log_lines.append(booking_report)
+            if clicked:
+                time.sleep(3)
+                log_lines.append("Перешёл на следующий месяц.")
 
-        success = "УСПЕШНО" in booking_report.upper() or "забронирован" in booking_report.lower()
-        return booking_report, success
+                if has_no_slots_text():
+                    log_lines.append("Следующий месяц: слотов нет.")
+                else:
+                    dates = get_available_dates()
+                    if dates:
+                        log_lines.append(f"Следующий месяц: найдено дат: {len(dates)}. Бронирую...")
+                        logger.warning(f"СЛОТЫ в следующем месяце — {len(dates)} дат")
+                        booking_report = try_book_slot(driver)
+                        log_lines.append(booking_report)
+                        success = "УСПЕШНО" in booking_report.upper() or "забронирован" in booking_report.lower()
+                        return booking_report, success
+                    else:
+                        log_lines.append("Следующий месяц: слотов нет.")
+
+                # Возврат на текущий месяц
+                prev_btns = driver.find_elements(
+                    By.CSS_SELECTOR,
+                    ".cal-prev, .prev, [class*='prev'], button, a"
+                )
+                for btn in prev_btns:
+                    txt = (btn.text or "").strip()
+                    if txt in ("<", "‹", "«", "Prev") or "prev" in (btn.get_attribute("class") or "").lower():
+                        driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(2)
+                        log_lines.append("Вернулся на текущий месяц.")
+                        break
+            else:
+                log_lines.append("Не нашёл кнопку перехода на следующий месяц.")
+
+        except Exception as e:
+            log_lines.append(f"Ошибка при проверке следующего месяца: {e}")
+
+        log_lines.append("Слотов нет.")
+        logger.info("Слотов нет")
+        return "Слотов нет", False
 
     except Exception as e:
         err = f"Критическая ошибка: {e}"
