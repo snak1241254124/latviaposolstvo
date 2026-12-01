@@ -113,11 +113,11 @@ def chats():
         return list(target_chat_ids)
 
 
-def tg(method: str, timeout: int = 20, **params):
+def tg(method: str, http_timeout: int = 20, **params):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
     data = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}).encode()
     req = urllib.request.Request(url, data=data)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=http_timeout) as resp:
         body = json.loads(resp.read().decode())
     if not body.get("ok"):
         raise RuntimeError(body)
@@ -349,7 +349,7 @@ def telegram_loop():
             params = {"timeout": 25}
             if offset is not None:
                 params["offset"] = offset
-            updates = tg("getUpdates", timeout=40, **params)
+            updates = tg("getUpdates", http_timeout=40, **params)
             for update in updates:
                 offset = update["update_id"] + 1
                 handle_update(update)
