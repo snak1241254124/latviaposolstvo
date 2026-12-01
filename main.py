@@ -41,7 +41,7 @@ TARGET_USERNAMES = ["snak777", "jaydayoungan1"]
 
 FIRST_NAME = "Сергей"
 LAST_NAME = "Сенин"
-EMAIL = "ser49200960@gmail.com"
+EMAIL = "helpersnak@gmail.com"
 PHONE = "+79121259141"
 
 LOG_FILE = "visa_bot_logs.txt"
