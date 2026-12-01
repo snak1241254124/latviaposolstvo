@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Следит за окошками на визу в посольстве Латвии в Москве
-и пишет в Telegram, когда появляется свободная дата.
+Следит за окошками на визу в посольстве Латвии в Москве.
+Когда дата появляется, бронирует ОДНО ближайшее время и пишет в Telegram.
 
-Сам ничего не бронирует. Запись только вручную:
+Запись идёт той же формой, что и на сайте:
 https://pieraksts.mfa.gov.lv/ru/moskva
 """
 
@@ -31,15 +31,17 @@ PHONE = "+79121259141"
 BASE = "https://pieraksts.mfa.gov.lv"
 START_URL = BASE + "/ru/moskva"
 VISA_LABEL = "Оформление визы"
+# Одно окошко за всё время работы. Повторно не бронирует.
+BOOK_ONE = True
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(ROOT, "visa_bot_logs.txt")
 CHAT_ID_FILE = os.path.join(ROOT, "saved_chat_id.txt")
+BOOKED_FILE = os.path.join(ROOT, "booked_slot.txt")
 
 MSK = timezone(timedelta(hours=3))
 INTERVAL_NORMAL = 40
 INTERVAL_PEAK = 15
-# Повтор того же списка дат, чтобы не пропустить, но не чаще раза в 10 минут.
 REPEAT_ALERT_SEC = 10 * 60
 ERROR_ALERT_SEC = 30 * 60
 # ===================================================
@@ -68,6 +70,7 @@ state = {
     "error": None,
     "error_alerted_at": 0.0,
     "checked_at": None,
+    "booked": None,
 }
 
 
@@ -96,6 +99,24 @@ def load_chat_ids():
         logger.info("Загружены chat_id: %s", target_chat_ids)
     except Exception:
         logger.exception("Не прочитал %s", CHAT_ID_FILE)
+
+
+def load_booked():
+    if not os.path.exists(BOOKED_FILE):
+        return
+    try:
+        raw = open(BOOKED_FILE, encoding="utf-8").read().strip()
+        if raw:
+            state["booked"] = raw
+            logger.info("Уже есть бронь, вторую не ставлю: %s", raw)
+    except Exception:
+        logger.exception("Не прочитал %s", BOOKED_FILE)
+
+
+def save_booked(text: str):
+    state["booked"] = text
+    with open(BOOKED_FILE, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def save_chat_id(chat_id: int):
@@ -181,6 +202,35 @@ def _dates_from_payload(raw: bytes) -> list:
     return sorted(set(found))
 
 
+def _unpadded(day: str) -> str:
+    year, month, dom = day[:10].split("-")
+    return f"{int(year)}-{int(month)}-{int(dom)}"
+
+
+def _page_text(html: str) -> str:
+    text = re.sub(r"<script[\s\S]*?</script>", " ", html, flags=re.I)
+    text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _looks_booked(url: str, html: str) -> bool:
+    if "mfa-form4" in html or "mfa-form3" in html:
+        return False
+    blob = (url + " " + _page_text(html)).lower()
+    markers = (
+        "подтвержд",
+        "успешно",
+        "на вашу почту",
+        "электронн",
+        "pieraksts ir",
+        "apstiprin",
+        "confirmation",
+        "step5",
+    )
+    return any(m in blob for m in markers)
+
+
 class SlotChecker:
     def __init__(self, first_name, last_name, email, phone):
         self.first_name = first_name
@@ -189,6 +239,8 @@ class SlotChecker:
         self.phone = phone
         jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        self.step3_url = None
+        self.service_id = None
 
     def _request(self, url, data=None, referer=None, xhr=False, timeout=40):
         headers = {"User-Agent": UA, "Accept-Language": "ru,en;q=0.8"}
@@ -203,6 +255,8 @@ class SlotChecker:
         if xhr:
             headers["Accept"] = "application/json, text/javascript, */*; q=0.01"
             headers["X-Requested-With"] = "XMLHttpRequest"
+        else:
+            headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         req = urllib.request.Request(url, data=body, headers=headers)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
@@ -227,7 +281,7 @@ class SlotChecker:
             else:
                 month += 1
 
-    def check(self) -> list:
+    def open_calendar(self) -> str:
         final, raw = self._request(START_URL)
         html = raw.decode("utf-8", "replace")
         final, raw = self._request(
@@ -246,24 +300,29 @@ class SlotChecker:
         html = raw.decode("utf-8", "replace")
         if "mfa-form2" not in html:
             raise RuntimeError("Не открылся шаг выбора услуги")
-        service_id = _visa_service_id(html)
-        logger.info("Услуга «%s», id=%s", VISA_LABEL, service_id)
+        self.service_id = _visa_service_id(html)
+        logger.info("Услуга «%s», id=%s", VISA_LABEL, self.service_id)
 
         step3, raw = self._request(
             final,
             data={
                 "_csrf-mfa-scheduler": _csrf(html),
-                "Persons[0][service_ids][]": service_id,
+                "Persons[0][service_ids][]": self.service_id,
             },
             referer=final,
         )
         html = raw.decode("utf-8", "replace")
         if "step3" not in step3 and "mfa-form3" not in html:
             raise RuntimeError("Не открылся календарь")
+        self.step3_url = step3
+        self._step3_html = html
+        return html
 
+    def list_dates(self) -> list:
+        html = self.open_calendar()
         _status, last_raw = self._request(
             BASE + "/ru/calendar/last-available-date",
-            referer=step3,
+            referer=self.step3_url,
             xhr=True,
         )
         last_day = json.loads(last_raw.decode())
@@ -275,13 +334,106 @@ class SlotChecker:
         for year, month in self._months(last_day):
             _url, payload = self._request(
                 f"{BASE}/ru/calendar/available-month-dates?year={year}&month={month}",
-                referer=step3,
+                referer=self.step3_url,
                 xhr=True,
             )
             month_dates = _dates_from_payload(payload)
             logger.info("%04d-%02d: %s", year, month, month_dates or "пусто")
             dates.extend(month_dates)
         return sorted(set(dates))
+
+    def _times_for(self, day: str) -> list:
+        _url, payload = self._request(
+            f"{BASE}/ru/calendar/available-time-slots?date={_unpadded(day)}",
+            referer=self.step3_url,
+            xhr=True,
+        )
+        data = json.loads(payload.decode())
+        slots = []
+        if not isinstance(data, list):
+            return slots
+        for index, group in enumerate(data):
+            if not isinstance(group, dict):
+                continue
+            times = group.get("times") or []
+            services = group.get("service_ids") or []
+            service_ids = []
+            for item in services:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    service_ids.append(str(item["id"]))
+                elif isinstance(item, (str, int)):
+                    service_ids.append(str(item))
+            if not service_ids:
+                service_ids = [self.service_id]
+            for clock in times:
+                if isinstance(clock, str) and clock.strip():
+                    slots.append((index, service_ids, clock.strip()))
+        return slots
+
+    def _confirm_page(self, url: str, html: str):
+        fields = {}
+
+        def put(name, value):
+            if name not in fields:
+                fields[name] = []
+            fields[name].append(value)
+
+        for tag in re.findall(r"<input\b[^>]*>", html, re.I):
+            name_m = re.search(r'name="([^"]+)"', tag)
+            if not name_m:
+                continue
+            name = name_m.group(1)
+            type_m = re.search(r'type="([^"]+)"', tag, re.I)
+            kind = (type_m.group(1) if type_m else "text").lower()
+            value_m = re.search(r'value="([^"]*)"', tag)
+            value = value_m.group(1) if value_m else ""
+            if kind in ("checkbox", "radio"):
+                put(name, value or "on")
+            elif kind == "hidden":
+                put(name, value)
+        if "_csrf-mfa-scheduler" not in fields:
+            put("_csrf-mfa-scheduler", _csrf(html))
+        data = {k: (v if len(v) > 1 else v[0]) for k, v in fields.items()}
+        return self._request(url, data=data, referer=url)
+
+    def book_earliest(self, dates) -> dict:
+        """Бронирует самое раннее время. Не подтверждает пустую дату."""
+        if not self.step3_url:
+            self.open_calendar()
+        for day in dates:
+            slots = self._times_for(day)
+            logger.info("%s слоты: %s", day, [s[2] for s in slots] or "нет времени")
+            if not slots:
+                continue
+            index, service_ids, clock = slots[0]
+            visit_date = _unpadded(day)
+            data = {"_csrf-mfa-scheduler": _csrf(self._step3_html)}
+            data[f"ServiceGroups[{index}][visit_date]"] = visit_date
+            data[f"ServiceGroups[{index}][visit_time]"] = clock
+            for n, service_id in enumerate(service_ids):
+                data[f"ServiceGroups[{index}][service_ids][{n}]"] = service_id
+            final, raw = self._request(self.step3_url, data=data, referer=self.step3_url)
+            html = raw.decode("utf-8", "replace")
+            if "mfa-form3" in html and "mfa-form4" not in html:
+                data[f"ServiceGroups[{index}][visit_date]"] = day[:10]
+                data["_csrf-mfa-scheduler"] = _csrf(html)
+                final, raw = self._request(final, data=data, referer=self.step3_url)
+                html = raw.decode("utf-8", "replace")
+            if "mfa-form4" in html or "/step4" in final:
+                final, raw = self._confirm_page(final, html)
+                html = raw.decode("utf-8", "replace")
+            snippet = _page_text(html)[:500]
+            logger.info("Ответ после брони %s: %s", final, snippet)
+            low = snippet.lower()
+            still_form = "mfa-form3" in html or "mfa-form4" in html
+            failed = any(w in low for w in ("ошиб", "error", "aizņemt", "не удалось", "недоступ"))
+            if still_form or (failed and not _looks_booked(final, html)):
+                raise RuntimeError(
+                    "Сайт не подтвердил запись. Если окошко ещё висит — бронируй руками. "
+                    + snippet[:240]
+                )
+            return {"date": day[:10], "time": clock, "url": final, "snippet": snippet}
+        raise RuntimeError("Даты есть, но свободного времени на них уже нет")
 
 
 def format_found(dates) -> str:
@@ -293,11 +445,41 @@ def format_found(dates) -> str:
     tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
     now = msk_now().strftime("%d.%m %H:%M")
     return (
-        "Окошко на визу появилось. Можно записываться.\n\n"
+        "Окошко на визу появилось.\n\n"
         f"{lines}\n\n"
-        "Бот сам НЕ записывает. Открой сайт и забронируй вручную:\n"
         f"{START_URL}\n\n"
         f"{now} МСК\n{tags}"
+    )
+
+
+def format_booked(booking, dates) -> str:
+    tags = " ".join(f"@{u}" for u in TARGET_USERNAMES)
+    now = msk_now().strftime("%d.%m %H:%M")
+    others = ""
+    rest = [d for d in dates if d != booking["date"]]
+    if rest:
+        others = "\nДругие даты на сайте ещё были:\n" + "\n".join(f"• {d}" for d in rest[:10])
+    return (
+        "Забронировал одно окошко.\n\n"
+        f"Дата: {booking['date']}\n"
+        f"Время: {booking['time']}\n"
+        f"Имя: {FIRST_NAME} {LAST_NAME}\n\n"
+        f"Проверь почту {EMAIL} — подтверждение должно прийти туда.\n"
+        "Если письма нет в течение нескольких минут, запись могла не сохраниться, зайди на сайт и проверь.\n"
+        f"{others}\n\n"
+        f"{now} МСК\n{tags}"
+    )
+
+
+def format_book_failed(dates, error) -> str:
+    now = msk_now().strftime("%d.%m %H:%M")
+    lines = "\n".join(f"• {d}" for d in dates[:15])
+    return (
+        "Окошко появилось, но автоматически забронировать не получилось.\n"
+        "Зайди на сайт и бронируй руками, пока не разобрали.\n\n"
+        f"{lines}\n\n"
+        f"{START_URL}\n\n"
+        f"{error}\n{now} МСК"
     )
 
 
@@ -308,11 +490,13 @@ def format_gone() -> str:
 
 def format_status() -> str:
     when = state["checked_at"] or "ещё не проверял"
+    booked = state["booked"]
+    head = f"Бронь: {booked}\n" if booked else "Брони ещё нет. Как появится время — заберу одно.\n"
     if state["error"]:
-        return f"Последняя проверка {when} МСК упала:\n{state['error']}"
+        return head + f"Последняя проверка {when} МСК упала:\n{state['error']}"
     if state["dates"]:
-        return "Сейчас есть даты:\n" + "\n".join(state["dates"][:25]) + f"\nПроверка: {when} МСК"
-    return f"Свободных дат нет.\nПоследняя проверка: {when} МСК"
+        return head + "Сейчас есть даты:\n" + "\n".join(state["dates"][:25]) + f"\nПроверка: {when} МСК"
+    return head + f"Свободных дат нет.\nПоследняя проверка: {when} МСК"
 
 
 def handle_update(update):
@@ -332,8 +516,8 @@ def handle_update(update):
     save_chat_id(chat_id)
     if text.startswith("/start"):
         send_message(
-            "Привет. Буду писать, только когда появится окошко на визу.\n"
-            "Сам не записываю. Команда /status — что было на последней проверке.",
+            "Привет. Слежу за окошками на визу и забронирую одно ближайшее, когда появится.\n"
+            "Второе сам не беру. /status — что было на последней проверке.",
             chat_id=chat_id,
         )
     elif text.startswith("/status"):
@@ -359,7 +543,7 @@ def telegram_loop():
 
 
 def monitoring_loop():
-    logger.info("Мониторинг запущен, бронь отключена")
+    logger.info("Мониторинг запущен, бронь одного окошка включена")
     while True:
         if not chats():
             logger.info("Жду /start от @snak777 или @jaydayoungan1")
@@ -369,14 +553,35 @@ def monitoring_loop():
         interval = get_interval()
         started = time.time()
         try:
-            dates = SlotChecker(FIRST_NAME, LAST_NAME, EMAIL, PHONE).check()
+            checker = SlotChecker(FIRST_NAME, LAST_NAME, EMAIL, PHONE)
+            dates = checker.list_dates()
             state["error"] = None
             state["checked_at"] = msk_now().strftime("%d.%m %H:%M:%S")
-            if dates:
+            if dates and BOOK_ONE and not state["booked"]:
+                try:
+                    booking = checker.book_earliest(dates)
+                    line = f"{booking['date']} {booking['time']}"
+                    save_booked(line)
+                    send_message(format_booked(booking, dates))
+                    state["dates"] = dates
+                    state["alerted_at"] = time.time()
+                    logger.info("Забронировано %s", line)
+                except Exception as exc:
+                    logger.exception("Бронь не прошла")
+                    changed = dates != state["dates"]
+                    stale = time.time() - state["alerted_at"] >= REPEAT_ALERT_SEC
+                    if changed or stale:
+                        send_message(format_book_failed(dates, exc))
+                        state["dates"] = dates
+                        state["alerted_at"] = time.time()
+            elif dates:
                 changed = dates != state["dates"]
                 stale = time.time() - state["alerted_at"] >= REPEAT_ALERT_SEC
                 if changed or stale:
-                    send_message(format_found(dates))
+                    extra = ""
+                    if state["booked"]:
+                        extra = f"\n\nУже забронировано: {state['booked']}. Второе не беру."
+                    send_message(format_found(dates) + extra)
                     state["dates"] = dates
                     state["alerted_at"] = time.time()
                 else:
@@ -391,7 +596,7 @@ def monitoring_loop():
             state["checked_at"] = msk_now().strftime("%d.%m %H:%M:%S")
             logger.exception("Проверка слотов")
             if time.time() - state["error_alerted_at"] >= ERROR_ALERT_SEC:
-                send_message(f"Проверка слотов сломалась, бронь не ставил.\n{exc}")
+                send_message(f"Проверка слотов сломалась.\n{exc}")
                 state["error_alerted_at"] = time.time()
 
         sleep_for = max(5, interval - (time.time() - started))
@@ -401,11 +606,15 @@ def monitoring_loop():
 
 def main():
     load_chat_ids()
+    load_booked()
     threading.Thread(target=telegram_loop, daemon=True).start()
     if chats():
+        booked = f"\nУже есть бронь: {state['booked']}. Вторую не ставлю." if state["booked"] else ""
         send_message(
-            "Слежу за окошками на визу (Москва). Сам не записываю.\n"
-            "Напишу, когда появится дата. /status — что на сайте сейчас."
+            "Слежу за окошками на визу (Москва).\n"
+            "Как появится время — забронирую одно ближайшее и напишу сюда."
+            + booked
+            + "\n/status — что на сайте сейчас."
         )
     monitoring_loop()
 
