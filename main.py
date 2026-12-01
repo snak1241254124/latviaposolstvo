@@ -283,6 +283,21 @@ def check_and_book():
         time.sleep(5)
         log_lines.append("Шаг 2 (выбор услуги «Оформление визы») пройден")
 
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+
+        # Сначала проверяем явные фразы «нет слотов»
+        no_slots_phrases = [
+            "visi pieejamie laiki ir aizņemti",
+            "все доступные времена заняты",
+            "нет свободных",
+            "aizņemti",
+        ]
+        if any(phrase.lower() in body_text.lower() for phrase in no_slots_phrases):
+            log_lines.append("Слотов нет (найдена фраза о занятости).")
+            logger.info("Слотов нет")
+            return "Слотов нет", False
+
+        # Потом проверяем реальные кликабельные даты
         available_dates = driver.find_elements(
             By.CSS_SELECTOR,
             "td[data-date]:not(.cal-outside)"
