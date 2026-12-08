@@ -20,7 +20,7 @@ import http.cookiejar
 from datetime import datetime, timedelta, timezone
 
 # ==================== НАСТРОЙКИ ====================
-TELEGRAM_TOKEN = "9034548469:AAGeANcMeZXok14sOZi2NIX2zVCzNNpxlrY"
+TELEGRAM_TOKEN = "9029781230:AAGOlR4qOyZkj2_D3epQ7mC7AcMfdzHn8d0"
 TARGET_USERNAMES = ["snak777", "jaydayoungan1"]
 
 FIRST_NAME = "Сергей"
